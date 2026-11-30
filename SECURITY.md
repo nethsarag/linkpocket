@@ -1,21 +1,12 @@
 # Security Policy
 
-## Supported Versions
+## Architecture & Zero-Trust Controls
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
-
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+- **Database Enforcement (RLS):** All tables (`public.folders`, `public.notes`) have PostgreSQL Row Level Security enabled with default deny. Anonymous access (`anon`) is completely revoked.
+- **PKCE OAuth Flow:** Sign-in uses OAuth 2.0 Authorization Code with PKCE (`S256`) via `chrome.identity.launchWebAuthFlow`.
+- **Strict Content Security Policy:** Extension pages only execute local scripts (`script-src 'self'`) and connect exclusively to `https://*.supabase.co`.
+- **XSS Prevention:** UI rendering never uses `innerHTML`; all user-authored titles and notes are mounted via `textContent` and safe `http(s)` URL parsing.
 
 ## Reporting a Vulnerability
 
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Please report security issues privately to the repository maintainer before public disclosure.

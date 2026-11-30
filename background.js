@@ -1,57 +1,79 @@
+import { CONFIG } from "./config.js";
 import { signInFlow } from "./auth.js";
-import { currentUser, listFolders, listNotes } from "./api.js";
+import { currentUser, syncAll, syncInfo } from "./api.js";
 import { notifyNewNote } from "./notify.js";
 
-// The popup closes when the Google sign-in window opens, so the flow runs here.
+// The popup closes when the Google sign-in window opens, so the OAuth PKCE flow runs here.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id) return; // only our own extension pages
-  if (msg?.type !== "lp:signin") return;
-  signInFlow(!!msg.interactive)
-    .then((user) => sendResponse({ ok: true, user }))
-    .catch((e) => sendResponse({ ok: false, error: e.message || "Sign-in failed." }));
-  return true; // keep the channel open for the async response
+  if (sender.id !== chrome.runtime.id) return;
+
+  if (msg?.type === "lp:signin") {
+    signInFlow(!!msg.interactive)
+      .then((user) => sendResponse({ ok: true, user }))
+      .catch((e) => sendResponse({ ok: false, error: e.message || "Sign-in failed." }));
+    return true;
+  }
+
+  if (msg?.type === "lp:sync") {
+    runSync(!!msg.notify)
+      .then((res) => sendResponse(res))
+      .catch((e) => sendResponse({ ok: false, error: e.message || "Sync failed." }));
+    return true;
+  }
 });
 
-// ---- New-note notifications for notes added by other people (shared folders) ----
-const ALARM = "lp-check-notes";
-const SEEN_KEY = "lp_seen_notes"; // { [folderId]: [noteId, ...] } notes we have already accounted for
+// ---- Hourly auto-sync (saves free-tier database requests) ----
+const ALARM = "lp-hourly-sync";
+const LEGACY_ALARM = "lp-check-notes";
+const PERIOD_MINUTES = Math.max(15, Number(CONFIG.AUTO_SYNC_MINUTES) || 60);
 
-function ensureAlarm() {
-  chrome.alarms.get(ALARM, (a) => {
-    if (!a) chrome.alarms.create(ALARM, { delayInMinutes: 1, periodInMinutes: 1 });
+function ensureHourlyAlarm() {
+  chrome.alarms.clear(LEGACY_ALARM, () => {});
+  chrome.alarms.get(ALARM, (existing) => {
+    if (!existing || existing.periodInMinutes !== PERIOD_MINUTES) {
+      chrome.alarms.create(ALARM, {
+        delayInMinutes: PERIOD_MINUTES,
+        periodInMinutes: PERIOD_MINUTES,
+      });
+    }
   });
 }
-chrome.runtime.onInstalled.addListener(ensureAlarm);
-chrome.runtime.onStartup.addListener(ensureAlarm);
-ensureAlarm();
 
-let checking = false;
-async function checkForNewNotes() {
-  if (checking) return;
-  checking = true;
+chrome.runtime.onInstalled.addListener(ensureHourlyAlarm);
+chrome.runtime.onStartup.addListener(ensureHourlyAlarm);
+ensureHourlyAlarm();
+
+async function runSync(notify = true) {
+  const me = await currentUser();
+  if (!me) return { ok: false, offline: false, pending: 0, newNotes: [] };
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    const info = await syncInfo();
+    return { ok: false, offline: true, pending: info.pending, newNotes: [] };
+  }
+  const res = await syncAll({ notify });
+  if (notify && res?.newNotes?.length) {
+    for (const item of res.newNotes) {
+      notifyNewNote(item.folderName, item.note, item.byEmail, false);
+    }
+  }
+  return res;
+}
+
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === ALARM) {
+    runSync(true).catch(() => {});
+  }
+});
+
+// When connection returns, only sync automatically if an hour has elapsed or local changes are waiting.
+self.addEventListener("online", async () => {
   try {
     const me = await currentUser();
-    if (!me) return; // signed out: nothing to watch
-    const stored = (await chrome.storage.local.get(SEEN_KEY))[SEEN_KEY];
-    const seen = stored || {};
-    const next = {};
-    for (const f of await listFolders(me.email)) {
-      const notes = await listNotes(f.id);
-      next[f.id] = notes.map((n) => n.id);
-      if (!stored || !(f.id in seen)) continue; // first look at a folder: record it, don't announce old notes
-      for (const n of notes) {
-        if (!seen[f.id].includes(n.id) && n.updatedBy !== me.email) notifyNewNote(f.name, n, n.updatedBy);
-      }
+    if (!me) return;
+    const { pending, lastSyncedAt } = await syncInfo();
+    const elapsed = Date.now() - (lastSyncedAt || 0);
+    if (pending > 0 || elapsed >= PERIOD_MINUTES * 60 * 1000) {
+      await runSync(true);
     }
-    await chrome.storage.local.set({ [SEEN_KEY]: next });
-  } catch {
-    // Offline, expired session or rate limit: try again on the next tick (queued changes stay saved).
-  } finally {
-    checking = false;
-  }
-}
-// Coming back online: send offline changes and refresh the offline copy right away.
-self.addEventListener("online", () => checkForNewNotes());
-chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === ALARM) checkForNewNotes();
+  } catch {}
 });

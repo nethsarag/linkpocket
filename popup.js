@@ -8,7 +8,17 @@ const banner = document.getElementById("banner");
 const TILES = ["#007aff", "#34c759", "#ff9500", "#af52de", "#ff2d55", "#32ade6", "#ff3b30", "#5856d6"];
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
-const S = { me: null, folders: [], folder: null, notes: [], anim: "", error: "", busy: false };
+const S = {
+  me: null,
+  folders: [],
+  folder: null,
+  notes: [],
+  anim: "",
+  error: "",
+  syncing: false,
+  pending: 0,
+  lastSyncedAt: 0,
+};
 
 /* ---------- tiny DOM helpers (no innerHTML anywhere: note content can never become markup) ---------- */
 function h(tag, props = {}, ...kids) {
@@ -40,6 +50,7 @@ const PATHS = {
   trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   pencil: "M4 20l4-1 11-11-3-3L5 16zM14 6l3 3",
   tab: "M3 5h18v14H3zM3 9h18",
+  sync: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M16 16h5v5",
 };
 function icon(name, size = 20) {
   const s = document.createElementNS(NS, "svg");
@@ -58,27 +69,67 @@ function toast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1900);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
 }
 
-// Shows "Offline" and how many changes are waiting to sync.
+function formatLastSync(ts) {
+  if (!ts) return "Not synced yet";
+  const mins = Math.floor((Date.now() - ts) / 60000);
+  if (mins < 1) return "Synced just now";
+  if (mins < 60) return `Synced ${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `Synced ${hrs}h ago`;
+  return `Synced ${Math.floor(hrs / 24)}d ago`;
+}
+
+// Updates sync status state, header indicator, and bottom offline/pending banner.
 async function updateSync() {
   if (!S.me) return banner.classList.remove("show");
   try {
-    const { offline, pending } = await api.syncInfo();
+    const { offline, pending, lastSyncedAt } = await api.syncInfo();
+    const prevPending = S.pending;
+    const prevSync = S.lastSyncedAt;
+    S.pending = pending;
+    S.lastSyncedAt = lastSyncedAt;
+
     const off = offline || !navigator.onLine;
-    const msg = off
-      ? pending ? `Offline · ${plural(pending, "change")} will sync when you're back online` : "Offline · showing what's saved on this device"
-      : pending ? `Syncing ${plural(pending, "change")}…` : "";
+    let msg = "";
+    if (S.syncing) {
+      msg = "Syncing with database…";
+    } else if (off) {
+      msg = pending
+        ? `Offline notepad · ${plural(pending, "change")} waiting to sync`
+        : "Offline notepad · Saved on this device";
+    } else if (pending > 0) {
+      msg = `${plural(pending, "unsynced change")} · Auto-syncs hourly or tap Sync`;
+    }
+
     banner.textContent = msg;
     banner.classList.toggle("show", !!msg);
+
+    // Update top-left sync status label & sync button dot in-place if mounted
+    const statusLabel = document.getElementById("nav-sync-status");
+    if (statusLabel) {
+      statusLabel.textContent = S.syncing
+        ? "Syncing…"
+        : off
+        ? "Offline"
+        : pending > 0
+        ? `${pending} unsynced`
+        : formatLastSync(lastSyncedAt);
+    }
+    if (prevPending !== pending || prevSync !== lastSyncedAt) {
+      document.querySelectorAll(".sync-dot").forEach((dot) => {
+        dot.style.display = pending > 0 && !S.syncing ? "block" : "none";
+      });
+    }
   } catch {}
 }
 
 async function act(fn) {
   try {
     const r = await fn();
-    updateSync();
+    await updateSync();
     return r;
   } catch (e) {
     if (e instanceof api.AuthError) {
@@ -88,8 +139,73 @@ async function act(fn) {
       return;
     }
     toast(e.message || "Something went wrong.");
-    updateSync();
+    await updateSync();
   }
+}
+
+/* ---------- manual & initial sync ---------- */
+async function syncNow(interactive = true) {
+  if (!S.me || S.syncing) return;
+  if (!navigator.onLine) {
+    if (interactive) toast("You're offline. Changes stay saved locally and sync automatically when online.");
+    await updateSync();
+    return;
+  }
+
+  S.syncing = true;
+  render();
+  await updateSync();
+
+  try {
+    const res = await api.syncAll({ notify: false });
+    await loadFolders();
+    if (S.folder) await loadNotes();
+
+    const dropped = await api.takeDropped();
+    if (interactive) {
+      if (res?.offline) {
+        toast("Offline · Changes saved locally until connected.");
+      } else if (dropped > 0) {
+        toast(`Synced (${plural(dropped, "offline edit")} skipped due to access change).`);
+      } else {
+        toast("Synced with database");
+      }
+    }
+  } catch (e) {
+    if (e instanceof api.AuthError) {
+      S.me = null;
+      S.error = e.message;
+    } else if (interactive) {
+      toast(e.message || "Sync failed. Your local notes are safe.");
+    }
+  } finally {
+    S.syncing = false;
+    render();
+    await updateSync();
+  }
+}
+
+function syncButton() {
+  const label = S.syncing
+    ? "Syncing with database"
+    : S.pending > 0
+    ? `Sync now (${plural(S.pending, "unsynced change")})`
+    : "Sync with database";
+  return h(
+    "button",
+    {
+      class: "icon-btn sync-btn" + (S.syncing ? " spinning" : ""),
+      "aria-label": label,
+      title: label,
+      disabled: S.syncing,
+      onclick: () => syncNow(true),
+    },
+    icon("sync", 20),
+    h("span", {
+      class: "sync-dot",
+      style: S.pending > 0 && !S.syncing ? "display:block" : "display:none",
+    })
+  );
 }
 
 /* ---------- link detection ---------- */
@@ -133,10 +249,10 @@ function copyText(text) {
   );
 }
 
-/* ---------- data ---------- */
+/* ---------- local-first data loading (0 network calls) ---------- */
 async function loadFolders() {
   await act(async () => {
-    S.folders = (await api.listFolders(S.me.email)).sort((a, b) => a.name.localeCompare(b.name));
+    S.folders = (await api.listFolders()).sort((a, b) => a.name.localeCompare(b.name));
     if (S.folder) S.folder = S.folders.find((f) => f.id === S.folder.id) || null;
   });
 }
@@ -154,12 +270,12 @@ function openSheet(build, onClose) {
   const onKey = (e) => e.key === "Escape" && close();
   let closed = false;
   function close() {
-    if (closed) return; // Escape, backdrop click and buttons can all fire; run once
+    if (closed) return;
     closed = true;
     document.removeEventListener("keydown", onKey);
     sheet.classList.add("out");
     setTimeout(() => overlay.remove(), 180);
-    onClose?.(); // lets a sheet save pending work however it was closed
+    onClose?.();
   }
   document.addEventListener("keydown", onKey);
   overlay.addEventListener("click", (e) => e.target === overlay && close());
@@ -231,6 +347,9 @@ function renderLogin() {
     try {
       S.me = await api.signIn(true);
       await loadFolders();
+      render();
+      await syncNow(false);
+      return;
     } catch (e) {
       S.error = e.message;
     }
@@ -239,10 +358,10 @@ function renderLogin() {
   mount(h("main", { class: "screen login" },
     h("img", { class: "logo", src: "icons/icon128.png", alt: "LinkPocket", width: 84, height: 84 }),
     h("h1", { text: "LinkPocket" }),
-    h("p", { class: "tag", text: "Keep the links and ideas worth sharing." }),
+    h("p", { class: "tag", text: "Offline-first notepad for links and ideas worth sharing." }),
     btn,
     S.error && h("p", { class: "err", text: S.error }),
-    h("p", { class: "fine", text: "We use your Google account only to sign you in. Your folders stay private until you share them." })
+    h("p", { class: "fine", text: "Works offline anytime. Auto-syncs hourly with Supabase or whenever you tap Sync." })
   ));
 }
 
@@ -263,18 +382,35 @@ function folderRow(f) {
 function renderFolders() {
   const mine = S.folders.filter((f) => isOwner(f));
   const shared = S.folders.filter((f) => !isOwner(f));
+  const statusText = S.syncing
+    ? "Syncing…"
+    : !navigator.onLine
+    ? "Offline"
+    : S.pending > 0
+    ? `${S.pending} unsynced`
+    : formatLastSync(S.lastSyncedAt);
+
   const screen = h("main", { class: "screen" },
-    h("header", { class: "nav" }, h("span"), h("span"),
-      h("span", { class: "nav-r" }, h("button", { class: "icon-btn", "aria-label": "New folder", onclick: newFolder }, icon("plus", 24)))),
+    h("header", { class: "nav" },
+      h("span", { id: "nav-sync-status", class: "nav-l", text: statusText }),
+      h("span"),
+      h("span", { class: "nav-r" },
+        syncButton(),
+        h("button", { class: "icon-btn", "aria-label": "New folder", title: "New folder", onclick: newFolder }, icon("plus", 24))
+      )
+    ),
     h("h1", { class: "large", text: "Folders" }),
     !S.folders.length && h("div", { class: "empty" },
       h("h2", { text: "No folders yet" }),
-      h("p", { text: "Create a folder to start saving links and ideas." }),
+      h("p", { text: "Create a folder to start saving links and ideas offline." }),
       h("button", { class: "btn primary", onclick: newFolder, text: "New folder" })),
     mine.length ? group("My folders", mine.map(folderRow)) : null,
     shared.length ? group("Shared with me", shared.map(folderRow)) : null,
-    h("div", { class: "acct" }, h("div", { text: S.me.email }),
-      h("button", { onclick: requestSignOut, text: "Sign out" }))
+    h("div", { class: "acct" },
+      h("div", { text: S.me.email }),
+      h("div", { class: "acct-sub", text: "Offline notepad · Auto-syncs every hour" }),
+      h("button", { onclick: requestSignOut, text: "Sign out" })
+    )
   );
   mount(screen);
   screen.querySelectorAll(".tile").forEach((t, i) => {
@@ -285,7 +421,7 @@ function renderFolders() {
 
 async function doSignOut() {
   await api.signOut();
-  S.me = null; S.folders = []; S.folder = null; S.error = "";
+  S.me = null; S.folders = []; S.folder = null; S.error = ""; S.pending = 0; S.lastSyncedAt = 0;
   banner.classList.remove("show");
   render();
 }
@@ -294,7 +430,7 @@ async function requestSignOut() {
   if (!pending) return doSignOut();
   confirmSheet({
     title: "Sign out",
-    message: `${plural(pending, "change")} made offline haven't synced yet and will be lost if you sign out. Go online first to keep them.`,
+    message: `${plural(pending, "change")} made locally haven't synced yet and will be lost if you sign out. Tap Sync first to keep them.`,
     label: "Sign out anyway",
     onConfirm: doSignOut,
   });
@@ -330,7 +466,11 @@ function renderFolder() {
     h("header", { class: "nav" },
       h("button", { class: "text-btn", onclick: goBack }, icon("back", 20), "Folders"),
       h("span", { class: "nav-title", text: f.name }),
-      h("span", { class: "nav-r" }, h("button", { class: "icon-btn", "aria-label": "Share folder", onclick: shareSheet }, icon("share", 22)))),
+      h("span", { class: "nav-r" },
+        syncButton(),
+        h("button", { class: "icon-btn", "aria-label": "Share folder", title: "Share folder", onclick: shareSheet }, icon("share", 22))
+      )
+    ),
     h("div", { class: "body-pad" },
       h("p", { class: "sect-f", style: null }, h("span", { class: "badge", text: roleLabel(f) })),
       group(
@@ -403,9 +543,9 @@ async function leaveFolder() {
   render();
 }
 
-/* ---------- note sheet (with autosave) ---------- */
-const AUTOSAVE_MS = 900; // save this long after the last keystroke
-const DRAFT_KEY = "lp_draft"; // on-device backup, so nothing is lost if the popup closes mid-edit
+/* ---------- note sheet (local autosave) ---------- */
+const AUTOSAVE_MS = 600;
+const DRAFT_KEY = "lp_draft";
 const DRAFT_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
 const saveDraft = (d) =>
@@ -425,14 +565,14 @@ async function readDraft() {
 function noteSheet(initialNote, draft = null) {
   const folder = S.folder;
   const editable = canEdit(folder);
-  let note = initialNote; // after the first autosave, a new note becomes a real saved note
+  let note = initialNote;
   let slot = note ? note.id : draft?.slot || null;
   let latest = draft ? { title: draft.title, text: draft.text } : { title: note?.title || "", text: note?.text || "" };
   let mode = !note || draft ? "edit" : "view";
   let timer = null;
-  let chain = Promise.resolve(); // saves run one at a time, in order
+  let chain = Promise.resolve();
   let statusEl = null;
-  let touched = false; // something was saved, so the list needs a refresh on close
+  let touched = false;
   let failMsg = "";
   let closeSheet = () => {};
 
@@ -447,16 +587,16 @@ function noteSheet(initialNote, draft = null) {
     const title = latest.title.trim();
     const text = latest.text;
     if (!title && !text.trim()) return setStatus("");
-    if (note && title === (note.title || "") && text === (note.text || "")) return void (await clearDraft()); // nothing new
-    if (!slot) slot = api.newId(); // new notes get their own id on the device, so they can be created offline
-    setStatus("Saving…");
+    if (note && title === (note.title || "") && text === (note.text || "")) return void (await clearDraft());
+    const isNew = !note;
+    if (!slot) slot = api.newId();
+    setStatus("Saving locally…");
     await saveDraft({ folderId: folder.id, slot, title: latest.title, text });
     try {
       const createdAt = note?.createdAt || note?.updatedAt || new Date().toISOString();
-      const saved = await api.saveNote(folder.id, { id: slot, title, text, createdAt }, S.me);
-      const wasNew = !note;
+      const saved = await api.saveNote(folder.id, { id: slot, title, text, createdAt, isNew }, S.me);
       note = saved;
-      if (wasNew) notifyNewNote(folder.name, note, S.me.email, true);
+      if (isNew) notifyNewNote(folder.name, note, S.me.email, true);
       touched = true;
       failMsg = "";
       const i = S.notes.findIndex((n) => n.id === slot);
@@ -464,10 +604,13 @@ function noteSheet(initialNote, draft = null) {
       else S.notes = [...S.notes, note].sort((a, b) => a.id.localeCompare(b.id));
       if (latest.title.trim() === title && latest.text === text) {
         await clearDraft();
-        const { pending } = await api.syncInfo();
-        setStatus(pending ? "Saved on this device. Will sync when you're back online." : "All changes saved");
+        setStatus(
+          navigator.onLine
+            ? "Saved locally · Auto-syncs hourly or tap Sync"
+            : "Saved offline · Will sync when you're back online"
+        );
       }
-      updateSync();
+      await updateSync();
     } catch (e) {
       if (e instanceof api.AuthError) {
         S.me = null;
@@ -475,8 +618,8 @@ function noteSheet(initialNote, draft = null) {
         closeSheet();
         return render();
       }
-      failMsg = "Couldn't save. Your text is backed up on this device.";
-      setStatus(`${e.message} Your text is backed up on this device.`, true);
+      failMsg = "Couldn't save locally. Your draft is backed up on this device.";
+      setStatus(`${e.message} Your draft is backed up on this device.`, true);
     }
   }
   const persist = () => (chain = chain.catch(() => {}).then(doSave));
@@ -511,7 +654,7 @@ function noteSheet(initialNote, draft = null) {
         const count = h("p", { class: "sect-f" });
         const status = h("p", { class: "sect-f save-status", role: "status" });
         statusEl = status;
-        setStatus(draft ? "Recovered your unsaved draft. Saving…" : "Changes save automatically.");
+        setStatus(draft ? "Recovered your unsaved draft. Saving…" : "Saves locally automatically.");
         const updateCount = () => {
           const n = findLinks(text.value).filter((l) => safeHref(l.raw)).length;
           count.textContent = n ? `${n} link${n > 1 ? "s" : ""} detected` : "Links you add become tappable.";
@@ -547,12 +690,11 @@ function noteSheet(initialNote, draft = null) {
           )
         );
         setTimeout(() => (note || draft ? text : title).focus(), 50);
-        if (draft) schedule(); // save the recovered draft right away
+        if (draft) schedule();
       }
       const draw = () => (mode === "edit" ? drawEdit() : drawView());
       draw();
     },
-    // Runs however the sheet closes (Done, Escape, tapping outside): flush, then refresh the list.
     async () => {
       clearTimeout(timer);
       await persist();
@@ -637,7 +779,7 @@ function shareSheet() {
               h("div", { class: "add-row" }, emailInput, h("button", { class: "text-btn bold", onclick: add, text: "Add" })),
               h("div", { class: "row" }, h("span", { class: "row-main" }, h("span", { class: "t", text: "Permission" })),
                 seg([["view", "View only"], ["edit", "Can edit"]], newRole, (r) => { newRole = r; draw(); }))),
-            h("p", { class: "sect-f", text: "They see this folder after signing in to LinkPocket with that email." })
+            h("p", { class: "sect-f", text: "Changes save locally and sync on the next hourly sync or when you tap Sync." })
           )
         )
       );
@@ -646,38 +788,37 @@ function shareSheet() {
   });
 }
 
-/* ---------- boot ---------- */
+/* ---------- boot (offline-first: 0 network calls if local snapshot exists) ---------- */
 async function boot() {
-  S.me = await api.currentUser(); // cached account: no login needed after the first time
+  S.me = await api.currentUser();
   if (!S.me && !(await api.wasSignedOut())) {
     try {
-      S.me = await api.signIn(false); // silent re-sign-in when Google already has a session
+      S.me = await api.signIn(false);
     } catch {
       S.me = null;
     }
   }
   if (S.me) {
-    render(); // show something immediately
     await loadFolders();
+    const info = await api.syncInfo();
+    S.pending = info.pending;
+    S.lastSyncedAt = info.lastSyncedAt;
     render();
-    updateSync();
-    api.prefetchNotes(S.folders); // keep every folder's notes readable offline (background, quiet)
+    await updateSync();
+
+    // Only fetch from Supabase automatically on first-ever boot when no local cache exists yet.
+    if (!(await api.hasLocalSnapshot()) && navigator.onLine) {
+      await syncNow(false);
+    }
+
     const dropped = await api.takeDropped();
     if (dropped) toast(`${plural(dropped, "offline change")} couldn't be saved (access changed).`);
-    await restoreDraft(); // reopen a note that was being edited when the popup closed
+    await restoreDraft();
     return;
   }
   render();
 }
 boot();
 
-// Network comes back: send queued changes and refresh. Going offline: just update the banner.
-window.addEventListener("online", async () => {
-  if (!S.me) return;
-  await loadFolders();
-  if (S.folder) await loadNotes();
-  render();
-  updateSync();
-  api.prefetchNotes(S.folders);
-});
+window.addEventListener("online", updateSync);
 window.addEventListener("offline", updateSync);
